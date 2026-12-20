@@ -122,3 +122,47 @@ test('a claim interrupted mid-flight resumes on restart and delivers exactly onc
   assert.equal(await pendingStored(), null);
   assert.deepEqual(await host.storage.get(MAIL_IGNORED_KEY), null);
 });
+
+test('intervening user switches to request-specific mail, including after restart and page replay', async t => {
+  const { host, control, sends, tickets, traces, pendingStored, boot, connect, deliver } = await connected(t);
+  control.intervening = true;
+  const input = message('854', '原文');
+  await deliver(input);
+  await until(() => traces.some(r => r.reason === 'intervening-user'));
+  const key = (await host.storage.keys()).find(k => k.startsWith('request.'));
+  await until(async () => (await host.storage.get(key)).mailOnly);
+  await deactivate();
+  control.intervening = false;
+  control.turn = 'done';
+  control.mails = [mail('msg_wrong', tickets[0].id, '错误会话', 55, 'different-chat')];
+  await boot();
+  await connect({ restore: true });
+  await deliver(input);
+  await until(() => traces.some(r => r.channel === 'mailbox-await'));
+  assert.equal(sends.length, 0);
+  control.mails.unshift(mail('msg_exact', tickets[0].id, '原文', 56));
+  await until(() => sends.length === 1);
+  await sleep(140);
+  assert.equal(tickets.length, 1);
+  assert.deepEqual(sends, [{ text: '原文', to: 'fixture-owner', context: input.context_token }]);
+  assert.equal((await host.storage.get(key)).stage, 'sent');
+  assert.deepEqual((await pendingStored()).map(p => [p.id, p.outbox]), [['msg_wrong', null]]);
+});
+
+test('after mailbox grace only a matching late reply has a route and nothing is auto-sent', async t => {
+  const { host, control, sends, tickets, traces, pendingStored, deliver } = await connected(t);
+  control.intervening = true;
+  const input = message('855', '迟到');
+  await deliver(input);
+  await until(() => traces.some(r => r.event === 'refused'), 15000);
+  assert.equal(traces.find(r => r.event === 'refused').reason, 'mailbox-unanswered');
+  control.mails = [mail('msg_late', tickets[0].id, '迟到', 57),
+    mail('msg_other', tickets[0].id, '错误会话', 58, 'different-chat')];
+  await until(async () => (await pendingStored())?.length === 2);
+  const pending = await pendingStored();
+  assert.equal(pending.find(p => p.id === 'msg_other').outbox, null);
+  assert.equal(pending.find(p => p.id === 'msg_late').outbox.context, input.context_token);
+  assert.deepEqual(sends, []);
+  await host.bridge.request('binding.mailRedeliver', { id: 'msg_late' });
+  assert.deepEqual(sends, [{ text: '迟到', to: 'fixture-owner', context: input.context_token }]);
+});

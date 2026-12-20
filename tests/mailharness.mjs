@@ -82,6 +82,7 @@ async function harness(t) {
         '\n[Reply: orca orchestration reply --id ' + tk.id + ' --from orca_session_id:' + chatId + ' --body "..."]' });
       entries.push({ kind: 'message', role: 'assistant', text: '答复 ' + (i + 1) });
     }
+    if (control.intervening && tickets.length) entries.push({ kind: 'message', role: 'user', text: 'other handoff' });
     return { kind: 'chat', source: 'chat', orcaSessionId: chatId, state: control.turn,
       limited: false, entries };
   };
