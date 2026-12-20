@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信双向桥</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; padding: 18px 14px; color: var(--orca-foreground, CanvasText); background: var(--orca-background, Canvas); font: 14px/1.5 system-ui, sans-serif }
+main { max-width: 26rem; margin: auto }
+h1 { margin: 0 0 16px; font-size: 1.1rem }
+h2 { margin: 18px 0 6px; font-size: .92rem; opacity: .8 }
+label { display: block; margin-bottom: 4px }
+select, input, button { width: 100%; min-height: 36px; font: inherit; border-radius: 5px }
+select, input { color: inherit; background: var(--orca-card, Canvas); border: 1px solid var(--orca-border, GrayText); padding: 6px }
+button { margin-top: 10px; border: 1px solid var(--orca-border, GrayText); background: var(--orca-primary, ButtonFace); color: var(--orca-primary-foreground, ButtonText); cursor: pointer }
+button:disabled { opacity: .6; cursor: default }
+#code { display: block; width: min(100%, 248px); height: auto; margin: 16px auto; image-rendering: pixelated; background: #fff }
+[hidden], #code[hidden] { display: none }
+#notice { color: var(--orca-destructive, CanvasText) }
+ul { margin: 6px 0; padding-left: 18px }
+li { margin: 2px 0; overflow-wrap: anywhere }
+#sessions li { font-size: .88rem; opacity: .9 }
+#unknown li, #mails li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: .88rem }
+#unknown li span, #mails li span { overflow-wrap: anywhere }
+#unknown button, #mails button { width: auto; min-height: 26px; margin: 0; padding: 0 12px; font-size: .85rem; flex: none }
+#unknown li button + button, #mails li button + button { margin-left: 0 }
+#media-dir-note { margin: 6px 0 0; font-size: .88rem; opacity: .9; overflow-wrap: anywhere }
+</style>
+</head>
+<body><main>
+<h1>连接个人微信</h1>
+<form id="bind"><label for="bot">接收消息的 Bot</label><select id="bot" required></select>
+<button id="start" disabled>显示绑定二维码</button></form>
+<p id="status" role="status">正在读取绑定状态…</p>
+<ul id="unknown" aria-live="polite" hidden></ul>
+<h2 id="mails-title" hidden>待处理回信</h2>
+<ul id="mails" aria-live="polite" hidden></ul>
+<img id="code" hidden alt="用本人微信扫描的绑定二维码">
+<form id="verify" hidden><label for="digits">微信上显示的 PIN</label>
+<input id="digits" type="password" inputmode="numeric" pattern="[0-9]+" autocomplete="off" required>
+<button id="submit-pin">验证</button></form>
+<h2 id="sessions-title" hidden>已映射会话</h2>
+<ul id="sessions" hidden></ul>
+<button id="disconnect" type="button" hidden>断开绑定</button>
+<h2>媒体下载目录</h2>
+<form id="media-dir"><label for="download-dir">新收图片 / 视频 / 文件的保存目录（绝对路径）</label>
+<input id="download-dir" type="text" autocomplete="off" spellcheck="false">
+<button id="save-dir" type="submit">保存目录</button>
+<p id="media-dir-note" role="status"></p></form>
+<p id="notice" role="alert"></p>
+</main>
+<script>
+(() => {
+  const element = id => document.getElementById(id);
+  const api = window.orca.plugin;
+  const labels = {
+    idle: '未绑定', loading: '正在获取二维码…', waiting: '未绑定，请用本人微信扫码并确认。',
+    pin: '未绑定，请输入手机上显示的 PIN。', verifying: '未绑定，正在验证 PIN…',
+    scanned: '已扫码，等待微信确认。', expired: '二维码已失效，请重新获取。',
+    saving: '正在保存已确认的绑定…',
+    connected: '已连接：微信发来的消息会投递到所选 Bot，回复自动发回微信。插件启用期间桥在后台持续收信，无需保持本面板打开。',
+    disconnecting: '正在断开绑定…', disconnected: '已断开', 'disconnect-error': '断开未完成，请重试。',
+    error: '连接失败：微信会话可能已过期，请重新扫码绑定。'
+  };
+  const unknownLabels = { 'dispatch-failed': '派发失败', 'dispatch-unknown': '派发状态未知', 'send-unknown': '发送结果待确认' };
+  const mailLabels = { 'ticket-closed': '票已完结的迟到回信', unattributed: '归属不到的回信' };
+  let bots = [];
+  let state = { phase: 'idle' };
+  let pending = false;
+  let lastQr;
+  let revision = 0;
+  function nameOf(botId) {
+    const bot = bots.find(b => b.id === botId);
+    return bot ? bot.name : botId;
+  }
+  function maskPeer(peer) {
+    const text = String(peer || '');
+    return text.length > 6 ? '微信用户 ' + text.slice(-6) : '微信用户 ' + text;
+  }
+  function renderSessions(view) {
+    const title = element('sessions-title');
+    const list = element('sessions');
+    const sessions = Array.isArray(view.sessions) ? view.sessions : [];
+    title.hidden = list.hidden = view.phase !== 'connected' && view.phase !== 'disconnect-error';
+    if (list.hidden) return;
+    list.replaceChildren();
+    for (const { peer, chat } of sessions) {
+      const item = document.createElement('li');
+      item.textContent = maskPeer(peer) + ' → ' + nameOf(view.bot) + '（会话 ' + String(chat || '').slice(0, 8) + '…）';
+      item.title = 'peer ' + peer + ' · chat ' + chat;
+      list.append(item);
+    }
+    if (!list.childElementCount) {
+      const item = document.createElement('li');
+      item.textContent = '尚无微信消息；从本人微信发一条消息后，这里会显示对应的专属会话。';
+      list.append(item);
+    }
+  }
+  function render(next) {
+    state = next;
+    const canDisconnect = ['connected', 'disconnect-error'].includes(next.phase);
+    const locked = canDisconnect || ['disconnecting', 'saving', 'loading'].includes(next.phase);
+    if (next.bot && Array.from(element('bot').options).some(option => option.value === next.bot)) {
+      element('bot').value = next.bot;
+    }
+    element('bot').disabled = locked || Boolean(next.qr);
+    element('start').disabled = pending || locked || !element('bot').value;
+    element('start').hidden = canDisconnect || next.phase === 'disconnecting';
+    element('disconnect').hidden = !canDisconnect;
+    element('disconnect').disabled = pending;
+    element('save-dir').disabled = pending;
+    element('start').textContent = next.qr || next.phase === 'expired' ? '重新获取二维码' : '显示绑定二维码';
+    element('status').textContent = labels[next.phase] || labels.error;
+    const unknown = element('unknown');
+    unknown.replaceChildren();
+    for (const entry of next.unknown || []) {
+      const { key, stage, summary, updatedAt } = entry;
+      const item = document.createElement('li');
+      const text = document.createElement('span');
+      const when = Number.isFinite(updatedAt) && updatedAt > 0
+        ? ' · ' + new Date(updatedAt).toTimeString().slice(0, 5) : '';
+      text.textContent = (unknownLabels[stage] || '状态未知') + when + ' · ' + String(key).slice(0, 12) +
+        (summary ? ' · ' + summary : '');
+      text.title = String(key);
+      item.append(text);
+      const again = document.createElement('button');
+      again.type = 'button';
+      again.textContent = '重投';
+      again.disabled = pending;
+      again.title = '重新派发这条消息（重放 handoff / 重发回信）';
+      again.onclick = () => { if (!pending) void action('binding.redeliver', { key }); };
+      item.append(again);
+      // Parked dispatches (v0.2.4) can be dismissed like pending mails: the
+      // tombstone stops every later re-listing and auto-redelivery, while the
+      // 重投 button next to it keeps working for entries still wanted.
+      const drop = document.createElement('button');
+      drop.type = 'button';
+      drop.textContent = '忽略';
+      drop.disabled = pending;
+      drop.title = '不再提示这条派发，也不会再被自动重投';
+      drop.onclick = () => { if (!pending) void action('binding.ignore', { key }); };
+      item.append(drop);
+      unknown.append(item);
+    }
+    unknown.hidden = !unknown.childElementCount;
+    // Pending reply mails (v0.2.3): late follow-ups for finished tickets and
+    // mails no ticket can claim. Redelivery needs the finished ticket's
+    // persisted WeChat routing; unattributable mails can only be dismissed.
+    const mails = element('mails');
+    mails.replaceChildren();
+    for (const entry of Array.isArray(next.mails) ? next.mails : []) {
+      const { id, summary, arrivedAt, reason, routable } = entry;
+      const item = document.createElement('li');
+      const text = document.createElement('span');
+      const when = Number.isFinite(arrivedAt) && arrivedAt > 0
+        ? ' · ' + new Date(arrivedAt).toTimeString().slice(0, 5) : '';
+      text.textContent = (mailLabels[reason] || '待处理回信') + when + ' · ' + String(summary || '');
+      item.append(text);
+      const again = document.createElement('button');
+      again.type = 'button';
+      again.textContent = '重投';
+      again.disabled = pending || !routable;
+      again.title = routable ? '把这条迟到的回信补发到微信' : '没有可用的微信路由（无所属票据），无法自动补发；可忽略';
+      again.onclick = () => { if (!pending && routable) void action('binding.mailRedeliver', { id }); };
+      item.append(again);
+      const drop = document.createElement('button');
+      drop.type = 'button';
+      drop.textContent = '忽略';
+      drop.disabled = pending;
+      drop.title = '不再提示这条回信';
+      drop.onclick = () => { if (!pending) void action('binding.mailIgnore', { id }); };
+      item.append(drop);
+      mails.append(item);
+    }
+    element('mails-title').hidden = mails.hidden = !mails.childElementCount;
+    if (lastQr !== next.qr) {
+      const image = element('code');
+      image.hidden = !next.qr;
+      if (next.qr) image.src = next.qr;
+      else image.removeAttribute('src');
+      lastQr = next.qr;
+    }
+    element('verify').hidden = next.phase !== 'pin';
+    if (next.phase !== 'pin') element('digits').value = '';
+    renderSessions(next);
+  }
+  async function action(name, data) {
+    pending = true;
+    element('notice').textContent = '';
+    const at = revision;
+    render(state);
+    try {
+      const result = await api.request(name, data);
+      if (at === revision) render(result);
+    } catch { element('notice').textContent = '操作未完成，请检查连接后重试。'; }
+    finally { pending = false; render(state); }
+  }
+  element('bind').onsubmit = event => {
+    event.preventDefault();
+    if (!pending) void action('binding.start', { bot: element('bot').value });
+  };
+  element('disconnect').onclick = () => {
+    if (!pending) void action('binding.disconnect', { generation: state.generation });
+  };
+  element('verify').onsubmit = event => {
+    event.preventDefault();
+    const digits = element('digits');
+    const pin = digits.value;
+    digits.value = '';
+    if (!pending && state.phase === 'pin') void action('binding.pin', { generation: state.generation, pin });
+  };
+  // Media download directory: basic client-side checks (nonempty, absolute
+  // path) then the worker validates writability and applies the change at once;
+  // its message is shown verbatim so invalid input gets a concrete reason.
+  const saveDirNote = text => { element('media-dir-note').textContent = text; };
+  async function saveDir(dir) {
+    pending = true;
+    render(state);
+    try {
+      const saved = await api.request('binding.mediaDir.save', { dir });
+      element('download-dir').value = saved.dir;
+      saveDirNote('已保存：之后的下载保存到 ' + saved.dir);
+    } catch (error) {
+      const detail = error && typeof error.message === 'string' && error.message ? error.message
+        : (typeof error === 'string' && error ? error : '');
+      saveDirNote('保存失败：' + (detail || '请检查路径后重试。'));
+    } finally {
+      pending = false;
+      render(state);
+    }
+  }
+  element('media-dir').onsubmit = event => {
+    event.preventDefault();
+    if (pending) return;
+    saveDirNote('');
+    element('notice').textContent = '';
+    const dir = element('download-dir').value.trim();
+    if (!dir) { saveDirNote('请填写媒体下载目录的绝对路径。'); return; }
+    if (!/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(dir)) {
+      saveDirNote('目录必须是绝对路径：Linux/macOS 以 / 开头，Windows 以盘符或 \\\\ 开头。');
+      return;
+    }
+    void saveDir(dir);
+  };
+  api.on('binding.changed', next => { revision++; render(next); });
+  async function open() {
+    const at = revision;
+    const [botList, saved, mediaDir] = await Promise.all([api.request('binding.bots', {}),
+      api.request('binding.state', {}), api.request('binding.mediaDir', {})]);
+    bots = botList;
+    for (const bot of botList) {
+      const option = document.createElement('option');
+      option.value = bot.id;
+      option.textContent = bot.name;
+      element('bot').append(option);
+    }
+    element('download-dir').value = mediaDir.dir || mediaDir.default;
+    render(at === revision ? saved : state);
+    if (!botList.length) element('notice').textContent = '本机还没有可选择的 Bot。';
+  }
+  open().catch(() => { element('status').textContent = '无法读取本机 Bot 或绑定状态。请检查本机 Orca CLI 启动器、执行权限和插件日志，再重新打开面板。'; });
+})();
+</script>
+</body>
+</html>

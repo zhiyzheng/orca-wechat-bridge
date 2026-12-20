@@ -1,0 +1,16 @@
+{
+  "name": "orca-wechat-bridge",
+  "version": "0.3.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs tests/*.node.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}
