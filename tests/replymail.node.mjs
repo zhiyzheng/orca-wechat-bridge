@@ -121,7 +121,7 @@ async function harness(t) {
       await host.storage.set('chat.' + account.epoch + '.fixture-owner', chatId);
     },
     deliver: async raw => {
-      const page = { msgs: [raw], get_updates_buf: 'consumed-' + (++batches) };
+      const page = { msgs: [raw].flat(), get_updates_buf: 'consumed-' + (++batches) };
       const wake = parked.shift();
       if (wake) wake(page); else pages.push(page);
     } };
@@ -240,4 +240,84 @@ test('a worker restart mid-conversation resumes the observation and delivers the
   // them to tell a ticket's claimed verdict from its late follow-ups.
   assert.deepEqual((done.replies || []).map(reply => reply.id), ['msg_late']);
   t.after(async () => { await deactivate(); });
+});
+
+test('pending reply blocks page commit, restart and replay share one observation', async t => {
+  const h = await harness(t);
+  h.control.turn = 'working';
+  await h.boot();
+  await h.connect();
+  const cursor = 'cursor.' + JSON.parse(await h.host.secrets.get('binding')).epoch;
+  const page = [message('201', 'https://mp.weixin.qq.com/s/example'),
+    { ...message('202', ''), item_list: [{ type: 5, video_item: {} }] }];
+  await h.deliver(page);
+  await until(() => h.tickets.length === 1);
+  h.control.mails = [mail('msg_wait', h.tickets[0].id, '文章回信', 99)];
+  await until(() => h.traces.some(r => r.event === 'read' && r.mails === 1 && r.state === 'working'));
+  assert.ok(!await h.host.storage.get(cursor));
+  assert.equal(h.sends.length, 0);
+  await deactivate();
+  await h.deliver(page);
+  await h.boot();
+  await h.connect({ restore: true });
+  await until(() => h.traces.filter(r => r.event === 'receipt').length >= 2);
+  h.control.turn = 'done';
+  await until(() => h.sends.length >= 2);
+  assert.equal(h.sends[0].text, '文章回信');
+  assert.match(h.sends[1].text, /视频文件/);
+  assert.equal(h.tickets.length, 1);
+  assert.equal(h.traces.filter(r => r.event === 'receipt').length, 2);
+  assert.equal(await h.host.storage.get(cursor), 'consumed-2');
+});
+
+function explicitReply(ticket, id, sequence, body) {
+  return { ...mail(id, ticket.id, body, sequence), to_handle: ticket.from_handle,
+    thread_id: ticket.id, subject: 'Re: ' + ticket.subject,
+    payload: JSON.stringify({ requestId: ticket.id, botAnswer: { from: 'bot', answers: body, next: '' } }) };
+}
+
+test('working redirected chat releases verified replies after quiet polls and unblocks the next card', async t => {
+  const h = await connected(t);
+  h.control.turn = 'working';
+  h.control.redirect = true;
+  await h.deliver([message('901', '文章'), { ...message('902', ''), item_list: [{ type: 90 }] }]);
+  await until(() => h.tickets.length === 1);
+  const ticket = h.tickets[0];
+  const first = explicitReply(ticket, 'msg_first', 1, '第一段');
+  h.control.mails = [{ ...first, to_handle: 'term_wrong' }, { ...first, thread_id: 'msg_wrong' },
+    { ...first, subject: 'progress' }, { ...first, from_handle: 'orca_session_id:wrong' },
+    { ...first, payload: JSON.stringify({ requestId: ticket.id }) }];
+  await until(() => h.traces.filter(r => r.event === 'read').length >= 7);
+  assert.equal(h.sends.length, 0);
+  assert.ok(!h.traces.some(r => r.event === 'reply-mail'));
+  h.control.mails = [first];
+  await until(() => h.traces.some(r => r.event === 'reply-mail'));
+  h.control.mails.unshift(explicitReply(ticket, 'msg_next', 2, '第二段'));
+  await until(() => h.sends.length >= 2);
+  assert.deepEqual(h.sends.map(s => s.context), ['fixture-route-901', 'fixture-route-902']);
+  assert.equal(h.sends[0].text, '第一段\n\n第二段');
+  assert.match(h.sends[1].text, /视频文件/);
+  assert.equal(h.tickets.length, 1);
+});
+
+test('restart revalidates stored mail against full live metadata during a working turn', async t => {
+  const h = await connected(t);
+  h.control.turn = 'working';
+  h.control.redirect = true;
+  const raw = message('903', '文章');
+  await h.deliver(raw);
+  await until(() => h.tickets.length === 1);
+  const full = explicitReply(h.tickets[0], 'msg_full', 7, '明确答复');
+  h.control.mails = [mail(full.id, h.tickets[0].id, full.body, 7)];
+  await until(() => h.traces.filter(r => r.mails === 1 && r.state === 'working').length >= 7);
+  assert.equal(h.sends.length, 0);
+  await deactivate();
+  h.control.mails = [full];
+  await h.deliver(raw);
+  await h.boot();
+  await h.connect({ restore: true });
+  await until(() => h.sends.length === 1);
+  await sleep(50);
+  assert.deepEqual(h.sends.map(s => s.text), ['明确答复']);
+  assert.equal(h.tickets.length, 1);
 });

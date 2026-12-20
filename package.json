@@ -1,6 +1,6 @@
 {
   "name": "orca-wechat-bridge",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "license": "MIT",
   "private": true,
   "type": "module",

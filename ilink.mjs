@@ -3,6 +3,7 @@
 // WoYun520/orca-mira-plugins weixin-client (MIT), which wrap Tencent's
 // MIT-licensed openclaw-weixin iLink Bot protocol. Unofficial community code,
 // not affiliated with Tencent Weixin.
+import { shareItem, shareText } from './channels.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 
 export const LOGIN_ORIGIN = 'https://ilinkai.weixin.qq.com';
@@ -34,7 +35,8 @@ function attachment(item, index) {
       fullUrl: item.image_item.media.full_url || undefined };
   }
   if (item.type === ItemType.VIDEO) {
-    if (!item.video_item?.media) return null;
+    const media = item.video_item?.media;
+    if (!nonempty(media?.encrypt_query_param) && !nonempty(media?.full_url)) return null;
     return { kind: 'video', name: '', encryptQueryParam: item.video_item.media.encrypt_query_param || '',
       aesKeyBase64: item.video_item.media.aes_key || '', fullUrl: item.video_item.media.full_url || undefined };
   }
@@ -47,26 +49,35 @@ function attachment(item, index) {
   return undefined;
 }
 
-// Classifies one inbound message. Returns null for anything this bridge does not
-// deliver: group/system/outgoing traffic, empty senders or unknown item types.
-// Unlike loqiu's owner-only filter, any nonempty sender is accepted so every
-// WeChat peer (the binding owner or anyone else who can reach the bot) gets its
-// own dedicated Orca chat. Voice is delivered through its WeChat-side transcript
-// (voice_item.text); image, video and file items become attachment descriptors
-// the receiver downloads from CDN.
-export function inbound(account, msg) {
-  if (!msg || msg.message_type !== 1 || msg.group_id || msg.delete_time_ms ||
-      !nonempty(msg.from_user_id) || msg.from_user_id === account.account ||
-      (msg.to_user_id && msg.to_user_id !== account.account) ||
-      !nonempty(msg.context_token)) return null;
+const controlField = key => key !== 'revoke_time_ms' && /^(tool|system|sysmsg|sys_|revoke|recall|control)/i.test(key);
+
+// Only content in an authenticated private user envelope can trigger a reply.
+export function inbound(account, msg, count = () => {}) {
+  const reject = reason => { count(reason); return null; };
+  if (!msg || msg.message_type !== 1 || msg.delete_time_ms || msg.revoke_time_ms || Object.keys(msg).some(controlField) ||
+      (msg.message_state != null && msg.message_state !== 2)) return reject('control');
+  if (msg.group_id || msg.room_id || (nonempty(msg.from_user_id) && msg.from_user_id.trim().endsWith('@chatroom'))) return reject('group');
+  if (!nonempty(msg.from_user_id) || msg.from_user_id.trim() === account.account ||
+      msg.to_user_id !== account.account ||
+      !nonempty(msg.context_token) || (msg.session_id != null && typeof msg.session_id !== 'string'))
+    return reject('route');
   const items = msg.item_list;
-  if (!Array.isArray(items) || !items.length) return null;
+  if (!Array.isArray(items) || !items.length) return reject('empty');
+  const id = msg.message_id || items[0]?.msg_id;
+  if (!nonempty(id)) return reject('invalid');
   const text = [];
   const attachments = [];
+  let unsupported = false;
   for (const [index, item] of items.entries()) {
-    if (!item || typeof item !== 'object') return null;
-    if (item.type === ItemType.TEXT) {
-      if (nonempty(item.text_item?.text)) text.push(item.text_item.text);
+    if (!Number.isSafeInteger(item?.type) || item.type <= 0) return reject('invalid');
+    if ([10, 11, 12].includes(item.type) || item.delete_time_ms || item.revoke_time_ms || Object.keys(item).some(controlField))
+      return reject('control');
+    if (item.type === ItemType.TEXT && nonempty(item.text_item?.text)) {
+      const raw = item.text_item.text;
+      if (/<(?:sysmsg|revokemsg)\b/i.test(raw)) return reject('control');
+      const parsed = shareText(raw);
+      if (parsed === '') unsupported = true;
+      else text.push(parsed ?? raw);
       continue;
     }
     if (item.type === ItemType.VOICE) {
@@ -74,15 +85,21 @@ export function inbound(account, msg) {
       text.push(nonempty(transcript) ? '[语音转写] ' + String(transcript).trim() : '[语音]（微信未提供转写文本）');
       continue;
     }
-    const kind = { [ItemType.IMAGE]: 'image', [ItemType.VIDEO]: 'video', [ItemType.FILE]: 'file' }[item.type];
-    if (!kind) return null;
+    if (item.type > ItemType.VIDEO) count('unknown');
     const desc = attachment(item, index);
-    if (desc === undefined) return null;
-    if (desc) attachments.push(desc);
+    if (desc) { attachments.push(desc); continue; }
+    const card = shareItem(item);
+    if (card) text.push(card);
+    else if (item.type >= ItemType.VIDEO || item.finderFeed || item.finder_feed ||
+        item.appmsg || item.card_item || item.channels_item || item.finder_item) unsupported = true;
   }
-  const id = msg.message_id || items[0].msg_id;
-  if (!nonempty(id)) return null;
-  if (!text.length && !attachments.length) return null; // nothing deliverable
+  if (!text.length && !attachments.length) {
+    if (!unsupported) return reject('empty');
+    count('notice');
+    return { id, peer: msg.from_user_id, session: msg.session_id || '', context: msg.context_token,
+      text: '', attachments, notice: true };
+  }
+  count('accepted');
   for (const [index, desc] of attachments.entries()) desc.id = id + '-' + desc.kind + '-' + index;
   return { id, peer: msg.from_user_id, session: msg.session_id || '', context: msg.context_token,
     text: text.join('\n'), attachments };

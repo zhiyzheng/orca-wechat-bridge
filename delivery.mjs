@@ -71,7 +71,6 @@ export class Receiver {
     Object.assign(this, { account, secrets, storage, bot, ilink, media, trace, pause, log, now,
       onUnknown, onMapping, onResolved, onMails });
     this.botKey = hash(JSON.stringify([account.epoch, account.bot]));
-    this.observers = new Map();
   }
   async recover(signal) {
     const ignored = new Set(await this.storage.get(DISPATCH_IGNORED_KEY) || []);
@@ -236,24 +235,38 @@ export class Receiver {
   // window; the inbox lists newest first and is re-read in full every poll.
   async collectReplies(entryKey, ticket, record) {
     const known = new Set((record.replies || []).map(reply => reply.id));
+    // Recheck the complete envelope against the live mailbox even for records
+    // persisted by older versions, which stored only id, body and sequence.
+    const verified = new Map();
     let mails;
     try { mails = await this.bot.pluginMailbox(); }
     catch (error) {
       this.trace({ event: 'reply-mail', key: entryKey.slice('request.'.length),
         error: String(error?.message || error).slice(0, 120) });
-      return record.replies || [];
+      return { replies: record.replies || [], explicit: false };
     }
     const fresh = [];
     for (const mail of mails) {
-      if (!mail || typeof mail.id !== 'string' || known.has(mail.id) || mail.type !== 'status' ||
+      if (!mail || typeof mail.id !== 'string' || !mail.id || mail.type !== 'status' ||
           typeof mail.body !== 'string' || mail.from_handle !== 'orca_session_id:' + ticket.chat) continue;
-      let requestId = null;
-      try { requestId = JSON.parse(mail.payload || '')?.requestId ?? null; } catch { requestId = null; }
-      if (requestId !== ticket.request) continue;
+      let payload;
+      try { payload = JSON.parse(mail.payload); } catch { continue; }
+      if (!ticket.request || payload?.requestId !== ticket.request) continue;
+      const answer = payload.botAnswer;
+      if (answer !== undefined || mail.thread_id || mail.subject) {
+        if (!ticket.source || mail.to_handle !== ticket.source || mail.thread_id !== ticket.request ||
+            !ticket.subject || mail.subject !== 'Re: ' + ticket.subject ||
+            !answer || !['from', 'answers', 'next'].every(k => typeof answer[k] === 'string')) continue;
+        if (ticket.bot === this.account.bot && ticket.source === this.bot.mailbox.peek() &&
+            ticket.subject.startsWith('微信 · ') && mail.body.trim()) verified.set(mail.id, mail.body);
+      }
+      if (known.has(mail.id)) continue;
       known.add(mail.id);
       fresh.push({ id: mail.id, body: mail.body, sequence: mail.sequence });
     }
-    if (!fresh.length) return record.replies || [];
+    const snapshot = replies => ({ replies, explicit: replies.length > 0 &&
+      replies.every(reply => verified.get(reply.id) === reply.body) });
+    if (!fresh.length) return snapshot(record.replies || []);
     fresh.reverse();
     const replies = [...(record.replies || []), ...fresh];
     if (replies.every(reply => Number.isSafeInteger(reply.sequence))) {
@@ -263,7 +276,7 @@ export class Receiver {
     await this.storage.set(entryKey, record);
     this.trace({ event: 'reply-mail', key: entryKey.slice('request.'.length),
       mails: replies.map(reply => reply.id) });
-    return replies;
+    return snapshot(replies);
   }
   // Mailbox reconciliation (v0.2.3). The claim loop only runs while a request
   // record is `observing`, so a bot that keeps mailing status updates for a
@@ -403,6 +416,15 @@ export class Receiver {
     this.onMails(left);
     return left;
   }
+  stats = {};
+  nextEmptyLog = 0;
+  count = name => { this.stats[name] = Math.min(999999, (this.stats[name] || 0) + 1); };
+  reportPage(empty) {
+    if (empty && this.now() < this.nextEmptyLog) return;
+    if (empty) this.nextEmptyLog = this.now() + 60000;
+    this.log('微信收件统计 ' + JSON.stringify(this.stats));
+    this.stats = {};
+  }
   async run(signal) {
     while (!signal.aborted) {
       try {
@@ -410,13 +432,18 @@ export class Receiver {
         signal.throwIfAborted();
         const page = await this.ilink.updates(this.account, cursor, signal);
         if (page.msgs != null && !Array.isArray(page.msgs)) throw new Error('微信消息列表无效');
-        for (const msg of page.msgs || []) {
+        const messages = (page.msgs || []).map(msg => inbound(this.account, msg, this.count));
+        if (messages.length) this.reportPage(false);
+        for (const message of messages) {
           signal.throwIfAborted();
-          const message = inbound(this.account, msg);
           if (message) await this.process(message, signal);
         }
         signal.throwIfAborted();
         if (typeof page.get_updates_buf === 'string' && page.get_updates_buf !== cursor) {
+          if (!page.msgs?.length) {
+            this.count('emptyCursorChange');
+            this.reportPage(true);
+          }
           this.cursorWrite = this.storage.set('cursor.' + this.account.epoch, page.get_updates_buf);
           try { await this.cursorWrite; } finally { this.cursorWrite = null; }
         }
@@ -485,6 +512,12 @@ export class Receiver {
       return;
     }
     if (record && record.signature !== signature && !resuming) return;
+    if (!record && message.notice) {
+      const reply = '收到一条暂时无法读取的分享或消息。请改发文字链接或视频文件。';
+      const { peer, session, context } = message;
+      return this.sendReply(entryKey, { key, bot: this.botKey, reply, summary: reply,
+        outbox: { peer, session, context } }, { key }, signal);
+    }
     if (!record || resuming) {
       const body = resuming ? record.body : await this.assemble(message, signal);
       const chat = await this.storage.get(chatKey);
@@ -566,16 +599,39 @@ export class Receiver {
     if (!chat) { await this.storage.set(chatKey, ticket.chat); this.onMapping(message.peer, ticket.chat); }
     await this.observeLoop(entryKey, record, message.peer, message.session, message.context, signal);
   }
-  // A restart can resume the same ticket through both recover() and the
-  // uncommitted WeChat page. Only one loop may reach the network boundary.
-  observeLoop(entryKey, ...args) {
-    if (!this.observers.has(entryKey)) {
-      const loop = this.observeTicket(entryKey, ...args).finally(() => this.observers.delete(entryKey));
-      this.observers.set(entryKey, loop);
+  async sendReply(entryKey, proof, identity, signal) {
+    const { key } = identity;
+    const { peer, context } = proof.outbox;
+    const account = this.account;
+    await this.storage.set(entryKey, { ...proof, stage: 'sending', attempts: 0 });
+    signal.throwIfAborted();
+    let stage;
+    try {
+      await this.ilink.send(account, { peer, context }, proof.reply, key, signal, async () => {
+        this.trace({ event: 'send-entry', ...proof, body: proof.reply, attempts: 1 });
+        await this.storage.set(entryKey, { ...proof, stage: 'sending', attempts: 1 });
+      });
+      stage = 'sent';
+    } catch (error) {
+      stage = 'send-unknown';
+      if (!signal.aborted) this.log('回信发送结果未知（' + key.slice(0, 8) + '）：' + describeError(error) + '；请在面板确认后重投。');
     }
-    return this.observers.get(entryKey);
+    await this.storage.set(entryKey, { ...proof, stage, attempts: 1 });
+    if (stage === 'send-unknown') this.onUnknown(key, { stage, summary: summarize(proof.reply),
+      updatedAt: this.now() });
+    else this.log('回信已发回微信（' + key.slice(0, 8) + '）');
+    this.trace({ event: stage, ...identity, attempts: 1 });
   }
-  async observeTicket(entryKey, record, peer, session, context, signal) {
+  // Startup recovery and a replay of the uncommitted page can overlap.
+  observations = new Map();
+  observeLoop(entryKey, ...args) {
+    if (!this.observations.has(entryKey)) {
+      const task = this.observe(entryKey, ...args).finally(() => this.observations.delete(entryKey));
+      this.observations.set(entryKey, task);
+    }
+    return this.observations.get(entryKey);
+  }
+  async observe(entryKey, record, peer, session, context, signal) {
     const account = this.account;
     const digest = (...v) => hash(JSON.stringify([account.epoch, ...v]));
     const key = entryKey.slice('request.'.length);
@@ -589,25 +645,34 @@ export class Receiver {
     // boundary, so the reply mail is those requests' only content channel.
     const mailOnly = !!ticket.redirected || !ticket.baseline;
     let maillessDoneMs = 0;
+    let stableReplies = null, stablePolls = 0;
     for (;;) {
       signal.throwIfAborted();
       if ((await this.storage.get(entryKey))?.stage !== 'observing') return;
       let result;
-      const replies = this.bot.mailbox ? await this.collectReplies(entryKey, ticket, record) : [];
+      const { replies, explicit } = this.bot.mailbox
+        ? await this.collectReplies(entryKey, ticket, record) : { replies: [] };
       if (replies.length) {
-        // The bot answered the handoff itself (requestId attribution). Send the
-        // merged bodies once the single-turn answer has fully settled.
         const state = await this.bot.turnState(ticket.chat);
         signal.throwIfAborted();
         if (state !== 'done') {
+          // A shared chat may stay working after replying to this handoff.
+          // Require four quiet intervals with every part independently proven.
+          stablePolls = explicit && state === 'working' && stableReplies === replies ? stablePolls + 1 : 0;
+          stableReplies = explicit && state === 'working' ? replies : null;
           this.trace({ event: 'read', ...identity, channel: 'mailbox', mails: replies.length, state, attempts: 0 });
+          if (stablePolls < 4) {
+            await this.pause(800, signal);
+            continue;
+          }
+          result = mailVerdict(replies);
+          result.state = state;
+        } else {
           await this.pause(800, signal);
-          continue;
+          result = mailVerdict((await this.collectReplies(entryKey, ticket, record)).replies);
         }
-        await this.pause(800, signal);
-        result = mailVerdict(await this.collectReplies(entryKey, ticket, record));
         this.trace({ event: 'read', ...identity, channel: 'mailbox', mails: replies.length,
-          reason: result.reason, state: 'done', attempts: 0 });
+          reason: result.reason, state, attempts: 0 });
       } else if (mailOnly || record.mailOnly) {
         const state = await this.bot.turnState(ticket.chat);
         signal.throwIfAborted();
@@ -648,24 +713,7 @@ export class Receiver {
         const proof = { ...evidence, state: result.state, limited: result.limited, anchor: result.anchor,
           parts: result.parts.map(hash), bodyHash: hash(result.body), reply: result.body,
           replies: record.replies || [], outbox: { peer, session, context } };
-        await this.storage.set(entryKey, { ...proof, stage: 'sending', attempts: 0 });
-        signal.throwIfAborted();
-        let stage;
-        try {
-          await this.ilink.send(account, { peer, context }, result.body, key, signal, async () => {
-            this.trace({ event: 'send-entry', ...proof, body: result.body, attempts: 1 });
-            await this.storage.set(entryKey, { ...proof, stage: 'sending', attempts: 1 });
-          });
-          stage = 'sent';
-        } catch (error) {
-          stage = 'send-unknown';
-          if (!signal.aborted) this.log('回信发送结果未知（' + key.slice(0, 8) + '）：' + describeError(error) + '；请在面板确认后重投。');
-        }
-        await this.storage.set(entryKey, { ...proof, stage, attempts: 1 });
-        if (stage === 'send-unknown') this.onUnknown(key, { stage, summary: summarize(result.body),
-          updatedAt: this.now() });
-        else this.log('回信已发回微信（' + key.slice(0, 8) + '）');
-        this.trace({ event: stage, ...identity, attempts: 1 });
+        await this.sendReply(entryKey, proof, identity, signal);
         return;
       }
       // A previous done page can be returned before the new handoff opens in the journal.

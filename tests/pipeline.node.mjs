@@ -227,3 +227,19 @@ test('the session mapping lands in storage and the panel view', async t => {
   assert.deepEqual(state.sessions, [{ peer: 'fixture-owner', chat: chatId }]);
   await until(() => ui.doc.querySelector('#sessions').childElementCount === 1);
 });
+
+test('article and cards on successive pages preserve order, context and deduplication', async t => {
+  const article = message('301', 'https://mp.weixin.qq.com/s/fixture');
+  const card = { ...message('302', ''), item_list: [{ type: 88, finderFeed: { desc: '海边' } }] };
+  const opaque = { ...message('303', ''), item_list: [{ type: 77, mystery_item: { secret: 'hidden' } }] };
+  const next = message('304', '[Channels] 风景 https://weixin.qq.com/sph/example?token=hidden');
+  const pages = [{ msgs: [article, card], get_updates_buf: 'first' },
+    { msgs: [card, opaque, opaque, next], get_updates_buf: 'second' }];
+  const { host, sends, tickets, rows } = await setup(t, { pages });
+  await until(() => rows.filter(r => r.event === 'sent').length === 4);
+  assert.deepEqual(tickets.map(t => t.body), [article.item_list[0].text_item.text,
+    '[视频号分享]\n海边', '[视频号分享]\n风景\nhttps://weixin.qq.com/sph/example']);
+  assert.deepEqual(sends.map(s => s.context), [article, card, opaque, next].map(m => m.context_token));
+  assert.match(sends[2].text, /改发文字链接/);
+  assert.equal(await host.storage.get('cursor.' + JSON.parse(await host.secrets.get('binding')).epoch), 'second');
+});
