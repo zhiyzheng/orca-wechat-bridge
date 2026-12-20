@@ -1,4 +1,4 @@
-# 微信双向桥 · Orca WeChat Bridge 0.3.0
+# 微信双向桥 · Orca WeChat Bridge 0.3.1
 
 ![微信双向桥 · Orca WeChat Bridge](assets/social-preview.jpg)
 
@@ -38,7 +38,7 @@ orca-ide plugin install . --environment local --json
 
 ## 找不到 Bot 或派发失败
 
-0.3.0 修复 Linux 安装目录只有 `resources/bin/orca-ide` 时的识别问题。插件宿主的环境可能与交互终端不同。
+0.3.1 从资源目录读取归档文件条目，避免 Electron 把 `app.asar` 显示为虚拟目录时误拒绝启动器。预检超时调整为 20 秒，日志会提示启动器检查或 Bot 列表读取的具体失败阶段。插件宿主的环境可能与交互终端不同。
 
 1. 检查插件宿主的 `ORCA_CLI_COMMAND`。如需指定，请用当前安装的 CLI **绝对路径**，可含空格，不加参数、引号或 shell 表达式。支持指向打包启动器的软链接和可识别的 Linux 会话转发脚本。通常无需设置。
 2. 插件从宿主资源目录查找 `resources/bin/orca-ide` 或 `resources/bin/orca`，兼顾 macOS 的 `Contents/Resources` 和 Windows 的 `.exe`。可识别宿主安装时只接受该安装的启动器。否则还会检查 Windows 默认安装目录和 PATH 里的绝对目录。Linux 在 PATH 中仅查找 `orca-ide`。
@@ -64,7 +64,7 @@ orca-ide plugin install . --environment local --json
 
 开发环境使用 Node.js 22+。在独立开发副本中用 `npm ci` 安装开发依赖，`npm test` 运行已有 Node 测试。发布目录应排除 `node_modules` 和本地运行数据。提交后可用 `plugin release-entry . --json` 核对 HEAD 的发布信息。
 
-本项目采用 [MIT 许可证](LICENSE)。感谢以下 MIT 项目，分发时请保留原许可和署名。
+本项目采用 [MIT 许可证](LICENSE)。感谢以下 MIT 项目，分发时请保留原许可、署名和[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 - [loqiu/Orca-WeChat-Bridge](https://github.com/loqiu/Orca-WeChat-Bridge) 提供 CLI 与回复归属算法、绑定、投递、面板和测试的基础，见 [loqiu 许可](LICENSES/loqiu.txt)。
 - [WoYun520/orca-mira-plugins](https://github.com/WoYun520/orca-mira-plugins) 的 weixin-bot 提供二维码渲染和媒体下载实现，见 [WoYun520 许可](LICENSES/WoYun520.txt)。

@@ -3,7 +3,7 @@
   "pluginApi": 1,
   "id": "wechat-bridge",
   "name": "微信双向桥",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MIT",
   "cover": { "path": "assets/cover.jpg", "alt": "纸飞机飞过海湾上的拱桥，在绿色聊天气泡和跃出海面的虎鲸之间传递消息" },
   "description": "把本人微信一对一对话（文字、图片、语音、视频、文件）双向连接到所选 Orca Bot：微信发来的消息进入 Bot 的专属会话，Bot 的回复自动合并后发回微信。",

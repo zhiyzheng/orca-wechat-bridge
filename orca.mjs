@@ -35,8 +35,8 @@ export async function cli(args, body, timeout = 30000) {
     }
     const reply = await invoke(args, timeout);
     if (reply?.missingLocalBot) throw new CliError('bot_not_found', '本机 Bot 列表中没有绑定的目标，请检查本机 Bot 和微信绑定');
-    if (!reply) throw new CliError('cli_unavailable',
-      '无法验证本机 Orca CLI。请检查 resources/bin 启动器、执行权限及 ORCA_CLI_COMMAND，确认本机 Bot 列表可读取。');
+    if (reply.unavailable) throw new CliError('cli_unavailable',
+      '无法验证本机 Orca CLI：' + reply.unavailable + '。请检查 resources/bin 启动器、执行权限及 ORCA_CLI_COMMAND，确认本机 Bot 列表可读取。');
     const result = JSON.parse(reply.stdout);
     if (result?.ok === true) return result.result;
     if (result?.ok === false && result.error?.code) throw refusal(result.error.code);
