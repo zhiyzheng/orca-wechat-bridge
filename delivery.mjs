@@ -71,6 +71,7 @@ export class Receiver {
     Object.assign(this, { account, secrets, storage, bot, ilink, media, trace, pause, log, now,
       onUnknown, onMapping, onResolved, onMails });
     this.botKey = hash(JSON.stringify([account.epoch, account.bot]));
+    this.observers = new Map();
   }
   async recover(signal) {
     const ignored = new Set(await this.storage.get(DISPATCH_IGNORED_KEY) || []);
@@ -324,7 +325,8 @@ export class Receiver {
         } else if ((record.replies || []).some(reply => reply.id === mail.id) ||
             (typeof record.bodyHash === 'string' && record.bodyHash === hash(mail.body))) {
           continue; // this mail WAS the verdict that ticket already delivered
-        } else {
+        } else if (typeof mail.from_handle === 'string' && mail.from_handle.startsWith('orca_session_id:') &&
+            record.chat === hash(JSON.stringify([this.account.epoch, mail.from_handle.slice('orca_session_id:'.length)]))) {
           reason = 'ticket-closed';
         }
       }
@@ -564,7 +566,16 @@ export class Receiver {
     if (!chat) { await this.storage.set(chatKey, ticket.chat); this.onMapping(message.peer, ticket.chat); }
     await this.observeLoop(entryKey, record, message.peer, message.session, message.context, signal);
   }
-  async observeLoop(entryKey, record, peer, session, context, signal) {
+  // A restart can resume the same ticket through both recover() and the
+  // uncommitted WeChat page. Only one loop may reach the network boundary.
+  observeLoop(entryKey, ...args) {
+    if (!this.observers.has(entryKey)) {
+      const loop = this.observeTicket(entryKey, ...args).finally(() => this.observers.delete(entryKey));
+      this.observers.set(entryKey, loop);
+    }
+    return this.observers.get(entryKey);
+  }
+  async observeTicket(entryKey, record, peer, session, context, signal) {
     const account = this.account;
     const digest = (...v) => hash(JSON.stringify([account.epoch, ...v]));
     const key = entryKey.slice('request.'.length);
@@ -597,7 +608,7 @@ export class Receiver {
         result = mailVerdict(await this.collectReplies(entryKey, ticket, record));
         this.trace({ event: 'read', ...identity, channel: 'mailbox', mails: replies.length,
           reason: result.reason, state: 'done', attempts: 0 });
-      } else if (mailOnly) {
+      } else if (mailOnly || record.mailOnly) {
         const state = await this.bot.turnState(ticket.chat);
         signal.throwIfAborted();
         maillessDoneMs = state === 'done' ? maillessDoneMs + 800 : 0;
@@ -623,6 +634,13 @@ export class Receiver {
         }
       }
       signal.throwIfAborted();
+      // Another handoff invalidates chat text, but the exact request and
+      // sender still identify reply mail. Keep that restriction on restart.
+      if (result.reason === 'intervening-user' && this.bot.mailbox) {
+        record.mailOnly = true;
+        await this.storage.set(entryKey, record);
+        continue;
+      }
       if (result.reason === 'complete') {
         // Persist the claim before crossing the non-idempotent network boundary.
         // `reply` and `outbox` stay with the record so a send-unknown outcome
@@ -658,7 +676,7 @@ export class Receiver {
         await this.pause(800, signal);
         continue;
       }
-      await this.storage.set(entryKey, { ...evidence, replies: record.replies || [],
+      await this.storage.set(entryKey, { ...evidence, replies: record.replies || [], outbox: { peer, session, context },
         stage: 'refused', reason: result.reason, attempts: 0 });
       this.trace({ event: 'refused', ...identity, reason: result.reason, attempts: 0 });
       return;
