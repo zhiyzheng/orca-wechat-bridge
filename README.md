@@ -1,4 +1,4 @@
-# 微信双向桥 · Orca WeChat Bridge 0.3.3
+# 微信双向桥 · Orca WeChat Bridge 0.3.4
 
 ![微信双向桥 · Orca WeChat Bridge](assets/social-preview.jpg)
 
