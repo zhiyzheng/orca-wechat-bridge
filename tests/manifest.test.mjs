@@ -10,7 +10,7 @@ import { readFile } from 'node:fs/promises';
 
 test('the manifest declares the keep-alive status bar item and v2 version', async () => {
   const manifest = JSON.parse(await readFile(new URL('../orca-plugin.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.3.4');
+  assert.equal(manifest.version, '0.3.5');
   assert.equal(manifest.execution, 'trusted-worker');
   assert.ok(manifest.main, 'the worker entry must stay for the status bar keep-alive to apply');
   const items = manifest.contributes.statusBarItems || [];

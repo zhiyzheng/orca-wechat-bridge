@@ -31,6 +31,14 @@ function hostResources() {
     const real = canonical(root);
     if (real && (canonical(entry(real)) || canonical(join(real, 'app.asar')))) return real;
   }
+  // Plugin hosts spawned as the bundled runtime (resources/runtime/bun-aot/…)
+  // report neither resourcesPath nor a sibling resources dir; anchor two
+  // levels up at the install's resources root.
+  const runtimeRoot = canonical(join(dir, '..', '..'));
+  if (runtimeRoot && basename(runtimeRoot) === 'resources' &&
+      (canonical(entry(runtimeRoot)) || canonical(join(runtimeRoot, 'app.asar')))) {
+    return runtimeRoot;
+  }
 }
 
 function* candidates(paths, root, cwd) {
